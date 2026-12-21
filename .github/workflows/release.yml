@@ -1,0 +1,89 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: windows }
+          - { os: ubuntu-latest,  name: linux }
+          - { os: macos-latest,   name: macos }
+    runs-on: ${{ matrix.os }}
+    env:
+      BACKEND_ADDR: ${{ secrets.BACKEND_ADDR }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: go test ./...
+        run: go test ./...
+
+      - name: Версия и ldflags
+        shell: bash
+        run: |
+          LD="-s -w"
+          if [ -n "$BACKEND_ADDR" ]; then LD="$LD -X main.backendAddr=$BACKEND_ADDR"; fi
+          echo "LD=$LD" >> "$GITHUB_ENV"
+          mkdir -p dist
+
+      - name: Windows
+        if: matrix.name == 'windows'
+        shell: bash
+        run: |
+          go generate ./cmd/cmproxy
+          CGO_ENABLED=0 go build -trimpath -ldflags "-H=windowsgui $LD" -o dist/cmproxy.exe ./cmd/cmproxy
+
+          choco install nsis -y
+          "/c/Program Files (x86)/NSIS/makensis.exe" packaging/windows.nsi
+
+      - name: Linux
+        if: matrix.name == 'linux'
+        shell: bash
+        run: |
+          CGO_ENABLED=0 go build -trimpath -ldflags "$LD" -o dist/cmproxy ./cmd/cmproxy
+          bash scripts/linux.sh
+          rm dist/cmproxy
+
+      - name: macOS (universal .app)
+        if: matrix.name == 'macos'
+        shell: bash
+        run: |
+          CGO_ENABLED=1 GOARCH=arm64 go build -trimpath -ldflags "$LD" -o dist/cmproxy-arm64 ./cmd/cmproxy
+          CGO_ENABLED=1 GOARCH=amd64 go build -trimpath -ldflags "$LD" -o dist/cmproxy-amd64 ./cmd/cmproxy
+          mkdir -p dist/cmproxy.app/Contents/MacOS
+          lipo -create -output dist/cmproxy.app/Contents/MacOS/cmproxy dist/cmproxy-arm64 dist/cmproxy-amd64
+          mkdir -p dist/cmproxy.app/Contents/Resources
+          cp packaging/icon.icns dist/cmproxy.app/Contents/Resources/
+          cp packaging/Info.plist dist/cmproxy.app/Contents/Info.plist
+          rm dist/cmproxy-arm64 dist/cmproxy-amd64
+          # ad-hoc подпись, чтобы Gatekeeper ругался мягче (без Developer ID всё равно будет предупреждение)
+          codesign --force --deep -s - dist/cmproxy.app
+          pkgbuild --component dist/cmproxy.app --install-location /Applications dist/cmproxy-macos.pkg
+          rm -rf dist/cmproxy.app
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cmproxy-${{ matrix.name }}
+          path: dist/*
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
