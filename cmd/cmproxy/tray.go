@@ -113,7 +113,10 @@ func startupState(auto bool) State {
 func trayText(st State, msg string) (title, tip string) {
 	switch st {
 	case Connecting:
-		return "Отмена", appTitle + ": подключаюсь…"
+		if msg == "" {
+			msg = "подключаюсь…"
+		}
+		return "Отмена", appTitle + ": " + msg
 	case Connected:
 		return "Отключить", appTitle + ": подключено. Клик — отключить"
 	case Failed:

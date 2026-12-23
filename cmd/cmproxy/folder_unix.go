@@ -17,7 +17,6 @@ func openPath(p string) {
 	default:
 		cmd = exec.Command("xdg-open", p)
 	}
-	hide(cmd)
 	if err := cmd.Start(); err != nil {
 		log.Printf("openPath: %v", err)
 		return

@@ -74,7 +74,6 @@ func ensureWarp(ctx context.Context) (Config, error) {
 	}
 	// Сохраняем сразу, чтобы больше не регистрироваться (rate limit).
 	if err := updateConfig(func(c *Config) {
-		c.AccountID, c.Token = r.AccountID, r.Token
 		c.PrivKey, c.PeerPub = r.PrivKey, r.PeerPub
 		c.EndpointIP, c.AddrV4 = r.EndpointIP, r.AddrV4
 		c.LastEndpoint = ""
@@ -168,8 +167,6 @@ func tryRegister(ctx context.Context, prof apiProfile, privB64, pubB64 string) (
 	}
 
 	return Config{
-		AccountID:  r.ID,
-		Token:      r.Token,
 		PrivKey:    privB64,
 		PeerPub:    peer.PublicKey,
 		EndpointIP: ip,

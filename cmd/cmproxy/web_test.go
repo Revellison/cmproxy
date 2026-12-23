@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -365,5 +366,28 @@ func TestWebCloseInterruptsStalledHalfClosedConnection(t *testing.T) {
 		remote.Close()
 		<-stopped
 		t.Fatal("web shutdown waited for stalled upstream")
+	}
+}
+
+// Optional runner smoke tests the actual production listener ports without
+// changing hosts, starting WARP or dialing any external origin. A denied or
+// occupied port is reported explicitly, not mistaken for verified support.
+func TestLocalWebPorts(t *testing.T) {
+	if os.Getenv("CMPROXY_TEST_LOW_PORTS") != "1" {
+		t.Skip("explicit low-port smoke only")
+	}
+	w, err := newWebProxy([]netip.Addr{netip.MustParseAddr("203.0.113.8")}, net.Listen,
+		testDialFunc(func(context.Context, string, string) (net.Conn, error) {
+			return nil, errors.New("external dial forbidden in bind smoke")
+		}))
+	if err != nil {
+		if os.Getenv("CMPROXY_REQUIRE_LOW_PORTS") == "1" {
+			t.Fatalf("real TCP ports 80/443 unavailable: %v", err)
+		}
+		t.Skipf("real TCP ports 80/443 unavailable: %v", err)
+	}
+	defer w.Close()
+	for _, ln := range w.listeners {
+		t.Logf("bound actual loopback listener %s", ln.Addr())
 	}
 }

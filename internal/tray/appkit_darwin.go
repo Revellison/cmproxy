@@ -96,7 +96,6 @@ func AddMenuItemCheckbox(title, tip string, on bool) *MenuItem {
 	}
 	return m
 }
-func (m *MenuItem) Disable()      { m.obj.Send(sel("setEnabled:"), false) }
 func (m *MenuItem) Checked() bool { return m.checked.Load() }
 func (m *MenuItem) Check() {
 	m.checked.Store(true)

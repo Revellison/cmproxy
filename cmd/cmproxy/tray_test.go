@@ -18,3 +18,14 @@ func TestTrayLabels(t *testing.T) {
 		}
 	}
 }
+
+func TestTrayConnectingPhase(t *testing.T) {
+	for _, msg := range []string{"Настройка hosts…", "Регистрация в WARP…", "Проверка сервера…"} {
+		if title, tip := trayText(Connecting, msg); title != "Отмена" || tip != appTitle+": "+msg {
+			t.Errorf("phase %q: title=%q; tooltip=%q", msg, title, tip)
+		}
+	}
+	if _, tip := trayText(Connecting, ""); tip != appTitle+": подключаюсь…" {
+		t.Errorf("startup tooltip=%q", tip)
+	}
+}

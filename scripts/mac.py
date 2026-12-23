@@ -2,6 +2,8 @@ from pathlib import Path
 import struct
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
+# Optional standalone cross-build ZIP packager (dist/mac-amd64 and dist/mac-arm64).
+# The release workflow instead builds with the Apple SDK and produces a .pkg.
 # Align Mach-O slices to 16 KiB, preserving Go's ad hoc signature.
 fat = bytearray(struct.pack(">II", 0xcafebabe, 2) + bytes(40))
 for i, arch in enumerate(("amd64", "arm64")):

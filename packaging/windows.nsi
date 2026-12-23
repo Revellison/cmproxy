@@ -1,6 +1,6 @@
 Unicode true
 Name "cmproxy"
-OutFile "../dist/cmproxy-Setup.exe"
+OutFile "..\dist\cmproxy-Setup.exe"
 Icon "icon.ico"
 UninstallIcon "icon.ico"
 RequestExecutionLevel admin
@@ -18,7 +18,7 @@ Section
  StrCmp $0 0 copyFiles
  Abort "Close cmproxy and retry."
 copyFiles:
- File "../dist/cmproxy.exe"
+ File "..\dist\cmproxy.exe"
  ExecWait '"$INSTDIR\cmproxy.exe" --install-service' $0
  StrCmp $0 0 installed
  Abort "Could not install cmproxy Hosts."

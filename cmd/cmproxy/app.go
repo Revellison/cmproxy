@@ -110,6 +110,14 @@ func (a *App) session(ctx context.Context) error {
 		stopWeb:     proxy.StopWeb,
 	})
 	if err != nil {
+		// run() normally suppresses errors on cancellation, but a failed
+		// hosts rollback must never be silently reported as a normal stop.
+		if ctx.Err() != nil {
+			if present, stateErr := hostsState(); present || stateErr != nil {
+				log.Printf("cancelled route setup: %v; hosts check: %v", err, stateErr)
+				notify(appTitle, "Не удалось подтвердить восстановление hosts")
+			}
+		}
 		return uerr("Не удалось настроить маршруты 80/443 и hosts", err)
 	}
 	defer func() {
