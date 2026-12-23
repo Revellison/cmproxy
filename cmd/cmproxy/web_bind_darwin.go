@@ -288,7 +288,7 @@ func receiveWebPorts(conn *net.UnixConn) ([]webListener, error) {
 	var listeners []webListener
 	for i, port := range []string{"80", "443"} {
 		accepting, err := unix.GetsockoptInt(fds[i], unix.SOL_SOCKET, unix.SO_ACCEPTCONN)
-		if err != nil || accepting != 1 {
+		if err != nil || accepting == 0 {
 			closeWebListeners(listeners)
 			return nil, errors.New("received descriptor is not a listening socket")
 		}
