@@ -98,7 +98,7 @@ jobs:
           cp packaging/Info.plist dist/cmproxy.app/Contents/Info.plist
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" dist/cmproxy.app/Contents/Info.plist
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" dist/cmproxy.app/Contents/Info.plist
-          lipo -verify_arch arm64 x86_64 dist/cmproxy.app/Contents/MacOS/cmproxy
+          lipo dist/cmproxy.app/Contents/MacOS/cmproxy -verify_arch arm64 x86_64
           rm dist/cmproxy-arm64 dist/cmproxy-amd64
           # ad-hoc подпись, чтобы Gatekeeper ругался мягче (без Developer ID всё равно будет предупреждение)
           codesign --force --deep -s - dist/cmproxy.app
