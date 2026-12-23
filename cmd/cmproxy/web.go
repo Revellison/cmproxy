@@ -13,6 +13,8 @@ import (
 
 const maxWebClients = 256
 
+var sharedIPv4 = netip.MustParsePrefix("100.64.0.0/10")
+
 // Resolve the real public website before hosts is modified. Cache only
 // numerical endpoints for this session; subsequent reconnects resolve anew.
 // In particular, never resolve the overridden name from a web handler.
@@ -27,9 +29,10 @@ func resolveWebAddresses(ctx context.Context, lookup func(context.Context, strin
 	out := make([]netip.Addr, 0, len(addrs))
 	for _, a := range addrs {
 		a = a.Unmap()
-		// The configured public site must not resolve back to this listener
-		// or a private LAN. Invalid, local and multicast answers are ignored.
-		if !a.IsGlobalUnicast() || a.IsPrivate() || a.IsLoopback() || seen[a] {
+		// The website must not resolve back to this listener or a private
+		// LAN. Reject invalid, local, shared and multicast answers. This
+		// is an address safety check, not a proof of Internet reachability.
+		if !a.IsGlobalUnicast() || a.IsPrivate() || a.IsLoopback() || a.Zone() != "" || sharedIPv4.Contains(a) || seen[a] {
 			continue
 		}
 		seen[a] = true

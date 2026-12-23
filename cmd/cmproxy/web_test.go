@@ -33,6 +33,7 @@ func TestResolveWebAddressesBeforeHosts(t *testing.T) {
 			netip.MustParseAddr("::ffff:127.0.0.1"),
 			netip.MustParseAddr("192.168.10.1"),
 			netip.MustParseAddr("169.254.10.1"),
+			netip.MustParseAddr("100.64.0.2"),
 			public, public6, public,
 		}, nil
 	})
