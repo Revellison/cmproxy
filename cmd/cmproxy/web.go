@@ -63,33 +63,54 @@ type webProxy struct {
 	wg      sync.WaitGroup
 }
 
-func newWebProxy(ips []netip.Addr, listen func(string, string) (net.Listener, error), dialer tcpDialer) (*webProxy, error) {
-	ctx, cancel := context.WithCancel(context.Background())
-	w := &webProxy{
-		ctx:     ctx,
-		cancel:  cancel,
-		dialer:  dialer,
-		ips:     append([]netip.Addr(nil), ips...),
-		failed:  make(chan error, 1),
-		clients: make(map[net.Conn]struct{}),
-	}
-	// The hostname resolves to the same loopback IP for every protocol.
-	// Reserve both web ports BEFORE the hosts edit; there is no fallback to
-	// some other service or unprivileged random port if a bind fails.
+// reserveWebPorts is shared by the GUI, the macOS privileged helper,
+// and tests. The privilege boundary grants only these two fixed listeners,
+// and no listener survives a partial failure.
+func reserveWebPorts(listen func(string, string) (net.Listener, error)) ([]webListener, error) {
+	var listeners []webListener
 	for _, port := range []string{"80", "443"} {
 		addr := net.JoinHostPort("127.0.0.1", port)
 		ln, err := listen("tcp4", addr)
 		if err != nil {
-			w.Close()
+			closeWebListeners(listeners)
 			return nil, fmt.Errorf("listen %s: %w", addr, err)
 		}
-		w.listeners = append(w.listeners, webListener{ln, port})
+		listeners = append(listeners, webListener{ln, port})
+	}
+	return listeners, nil
+}
+
+func closeWebListeners(listeners []webListener) {
+	for _, ln := range listeners {
+		ln.Close()
+	}
+}
+
+func newWebProxy(ips []netip.Addr, listen func(string, string) (net.Listener, error), dialer tcpDialer) (*webProxy, error) {
+	listeners, err := reserveWebPorts(listen)
+	if err != nil {
+		return nil, err
+	}
+	return startWebProxy(ips, listeners, dialer), nil
+}
+
+// Ownership of the already-bound sockets passes to the unprivileged proxy.
+func startWebProxy(ips []netip.Addr, listeners []webListener, dialer tcpDialer) *webProxy {
+	ctx, cancel := context.WithCancel(context.Background())
+	w := &webProxy{
+		ctx:       ctx,
+		cancel:    cancel,
+		dialer:    dialer,
+		ips:       append([]netip.Addr(nil), ips...),
+		listeners: listeners,
+		failed:    make(chan error, 1),
+		clients:   make(map[net.Conn]struct{}),
 	}
 	for _, ln := range w.listeners {
 		w.wg.Add(1)
 		go w.accept(ln)
 	}
-	return w, nil
+	return w
 }
 
 func (w *webProxy) accept(ln webListener) {

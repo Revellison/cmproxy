@@ -20,6 +20,8 @@ func main() {
 	// Обрабатывается ДО single-instance, иначе упрёмся в замок основной копии.
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case "--bind-web":
+			os.Exit(webBindCLI(os.Args[2:]))
 		case "--hosts-add":
 			os.Exit(hostsCLI(true))
 		case "--hosts-remove":

@@ -18,9 +18,16 @@ func elevate(args ...string) error {
 		return err
 	}
 	if runtime.GOOS == "darwin" {
-		cmdline := shQuote(exe) + " " + strings.Join(args, " ")
+		cmdline := shQuote(exe)
+		for _, arg := range args {
+			cmdline += " " + shQuote(arg)
+		}
+		prompt := appTitle + ": нужно изменить hosts для " + hostName
+		if len(args) > 0 && args[0] == "--bind-web" {
+			prompt = appTitle + ": нужно открыть локальные веб-порты 80 и 443"
+		}
 		script := fmt.Sprintf(`do shell script %s with prompt %s with administrator privileges`,
-			asQuote(cmdline), asQuote(appTitle+": нужно добавить "+hostName+" в hosts"))
+			asQuote(cmdline), asQuote(prompt))
 		if out, err := exec.Command("osascript", "-e", script).CombinedOutput(); err != nil {
 			return fmt.Errorf("osascript: %v: %s", err, strings.TrimSpace(string(out)))
 		}

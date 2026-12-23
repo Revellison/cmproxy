@@ -52,10 +52,11 @@ func (p *Proxy) StartWeb(ctx context.Context) (*webProxy, error) {
 	if err != nil {
 		return nil, err
 	}
-	w, err := newWebProxy(ips, net.Listen, &net.Dialer{})
+	listeners, err := bindPlatformWebPorts(ctx)
 	if err != nil {
 		return nil, err
 	}
+	w := startWebProxy(ips, listeners, &net.Dialer{})
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.web != nil {
