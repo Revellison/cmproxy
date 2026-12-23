@@ -287,10 +287,9 @@ func receiveWebPorts(conn *net.UnixConn) ([]webListener, error) {
 	}
 	var listeners []webListener
 	for i, port := range []string{"80", "443"} {
-		accepting, err := unix.GetsockoptInt(fds[i], unix.SOL_SOCKET, unix.SO_ACCEPTCONN)
-		if err != nil || accepting == 0 {
+		if err := validateMacListenerFD(fds[i], port); err != nil {
 			closeWebListeners(listeners)
-			return nil, errors.New("received descriptor is not a listening socket")
+			return nil, err
 		}
 		f := os.NewFile(uintptr(fds[i]), "cmproxy-web-listener")
 		ln, err := net.FileListener(f)
@@ -309,4 +308,44 @@ func receiveWebPorts(conn *net.UnixConn) ([]webListener, error) {
 		listeners = append(listeners, webListener{ln, port})
 	}
 	return listeners, nil
+}
+
+// Darwin defines the SO_ACCEPTCONN flag but does not support querying it
+// via getsockopt(SOL_SOCKET). Check the type and exact bound IPv4 address,
+// then verify the socket can accept without blocking. No packet is sent
+// and no connection is made by this validation.
+func validateMacListenerFD(fd int, port string) error {
+	kind, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_TYPE)
+	if err != nil || kind != unix.SOCK_STREAM {
+		return fmt.Errorf("received descriptor is not a stream socket: %v", err)
+	}
+	sa, err := unix.Getsockname(fd)
+	if err != nil {
+		return fmt.Errorf("inspect bound web socket: %w", err)
+	}
+	a, ok := sa.(*unix.SockaddrInet4)
+	wantPort, err := strconv.Atoi(port)
+	if err != nil || !ok || a.Addr != [4]byte{127, 0, 0, 1} || a.Port != wantPort {
+		return errors.New("received descriptor has incorrect bound address")
+	}
+	if err := unix.SetNonblock(fd, true); err != nil {
+		return fmt.Errorf("set received web socket nonblocking: %w", err)
+	}
+	for i := 0; i < 3; i++ {
+		client, _, err := unix.Accept(fd)
+		switch {
+		case err == nil:
+			// A connection raced the handoff, before hosts was changed.
+			// It also proves this is a listening socket. Do not retain it.
+			unix.Close(client)
+			return nil
+		case errors.Is(err, unix.EAGAIN), errors.Is(err, unix.EWOULDBLOCK):
+			return nil
+		case errors.Is(err, unix.EINTR), errors.Is(err, unix.ECONNABORTED):
+			continue
+		default:
+			return fmt.Errorf("received web socket is not accepting: %w", err)
+		}
+	}
+	return errors.New("could not validate received web listener")
 }
