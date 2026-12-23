@@ -1,3 +1,5 @@
+# Optional icon regeneration script; run from the repository root with Pillow.
+# Release builds embed the checked-in assets and do not require Python.
 from pathlib import Path
 from PIL import Image,ImageDraw
 p=Path("internal/icons")
