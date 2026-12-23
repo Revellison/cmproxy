@@ -10,8 +10,6 @@ import (
 
 type Config struct {
 	// WARP
-	AccountID    string `json:"account_id"`
-	Token        string `json:"token"`
 	PrivKey      string `json:"priv_key"` // base64
 	PeerPub      string `json:"peer_pub"` // base64
 	EndpointIP   string `json:"endpoint_ip"`
@@ -47,6 +45,7 @@ func configPath() string { return filepath.Join(configDir(), "config.json") }
 func loadConfig() error {
 	cfgMu.Lock()
 	defer cfgMu.Unlock()
+	var imported bool
 	b, err := os.ReadFile(configPath())
 	if errors.Is(err, os.ErrNotExist) {
 		// Import the previous profile only when no cmproxy profile exists.
@@ -58,18 +57,28 @@ func loadConfig() error {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
-		if err != nil {
-			return err
-		}
-		if err = json.Unmarshal(b, &cfg); err != nil {
-			return err
-		}
-		return saveConfigLocked()
+		imported = true
 	}
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal(b, &cfg)
+
+	// Credentials for the one-time WARP enable request are not needed
+	// afterwards. Recognize old JSON keys to remove them from our profile
+	// without registering a new device or changing the WireGuard settings.
+	var stored struct {
+		Config
+		AccountID json.RawMessage `json:"account_id"`
+		Token     json.RawMessage `json:"token"`
+	}
+	if err := json.Unmarshal(b, &stored); err != nil {
+		return err
+	}
+	cfg = stored.Config
+	if imported || stored.AccountID != nil || stored.Token != nil {
+		return saveConfigLocked()
+	}
+	return nil
 }
 
 func getConfig() Config {
