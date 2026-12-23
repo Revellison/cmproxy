@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -112,7 +113,23 @@ func acceptWebPorts(server *net.UnixListener) ([]webListener, error) {
 	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		return nil, err
 	}
-	return receiveWebPorts(conn)
+	listeners, err := receiveWebPorts(conn)
+	if err != nil {
+		return nil, err
+	}
+	// Acknowledge only after the descriptors have been received, validated
+	// and duplicated by net.FileListener. Darwin can invalidate SCM_RIGHTS
+	// sockets if the sender drops its reference before adoption.
+	if err := conn.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		closeWebListeners(listeners)
+		return nil, err
+	}
+	n, err := conn.Write([]byte{2})
+	if err != nil || n != 1 {
+		closeWebListeners(listeners)
+		return nil, fmt.Errorf("acknowledge web socket adoption: %d bytes, %v", n, err)
+	}
+	return listeners, nil
 }
 
 func unixPeer(conn *net.UnixConn, needPID bool) (uid uint32, pid int, err error) {
@@ -241,6 +258,19 @@ func sendWebPorts(args []string) error {
 	}
 	if n != 1 || oobn != len(rights) {
 		return errors.New("incomplete web bind descriptor transfer")
+	}
+	// Hold both original listeners and the transferred file copies until
+	// the unprivileged peer has adopted them. On macOS an immediate close
+	// after sendmsg can produce EOF on SCM_RIGHTS-received sockets.
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return err
+	}
+	var ack [1]byte
+	if _, err := io.ReadFull(conn, ack[:]); err != nil {
+		return fmt.Errorf("waiting for web socket adoption: %w", err)
+	}
+	if ack[0] != 2 {
+		return errors.New("invalid web socket adoption acknowledgement")
 	}
 	return nil
 }
