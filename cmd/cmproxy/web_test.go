@@ -110,11 +110,11 @@ func TestSeparateWebPortsAndTLS(t *testing.T) {
 	tr := &http.Transport{DialContext: dialLocal, TLSClientConfig: cfg}
 	defer tr.CloseIdleConnections()
 	client := &http.Client{
-		Transport: tr,
-		Timeout: 5*time.Second,
+		Transport:     tr,
+		Timeout:       5 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	res, err := client.Get("http://"+hostName+"/start")
+	res, err := client.Get("http://" + hostName + "/start")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,13 +157,13 @@ func TestWebBindFailureRollsBackAllListeners(t *testing.T) {
 
 func TestRoutingPreparationAndCleanup(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		stale     bool
-		bindErr   bool
-		addErr    bool
-		removeErr bool
+		name        string
+		stale       bool
+		bindErr     bool
+		addErr      bool
+		removeErr   bool
 		cancelOnAdd bool
-		want      []string
+		want        []string
 	}{
 		{name: "normal", want: []string{"stop", "start", "add", "remove", "stop"}},
 		{name: "stale", stale: true, want: []string{"remove", "stop", "start", "add", "remove", "stop"}},
@@ -249,7 +249,7 @@ func TestMinecraftUsesOnlyTunnelAndKeepsHalfClose(t *testing.T) {
 			return
 		}
 		defer c.Close()
-		c.SetDeadline(time.Now().Add(5*time.Second))
+		c.SetDeadline(time.Now().Add(5 * time.Second))
 		request, err := io.ReadAll(c)
 		if err == nil && string(request) != "minecraft" {
 			err = errors.New("unexpected game request")
@@ -283,7 +283,7 @@ func TestMinecraftUsesOnlyTunnelAndKeepsHalfClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	client.SetDeadline(time.Now().Add(5*time.Second))
+	client.SetDeadline(time.Now().Add(5 * time.Second))
 	if _, err := io.WriteString(client, "minecraft"); err != nil {
 		t.Fatal(err)
 	}
@@ -296,5 +296,73 @@ func TestMinecraftUsesOnlyTunnelAndKeepsHalfClose(t *testing.T) {
 	}
 	if err := <-backendDone; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestWebCloseInterruptsStalledHalfClosedConnection(t *testing.T) {
+	backend, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		c, err := backend.Accept()
+		if err == nil {
+			accepted <- c
+		}
+	}()
+	w, err := newWebProxy([]netip.Addr{netip.MustParseAddr("203.0.113.8")}, func(network, _ string) (net.Listener, error) {
+		return net.Listen(network, "127.0.0.1:0")
+	}, testDialFunc(func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, backend.Addr().String())
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := net.DialTCP("tcp4", nil, w.listeners[0].Addr().(*net.TCPAddr))
+	if err != nil {
+		w.Close()
+		t.Fatal(err)
+	}
+	defer client.Close()
+	client.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(client, "request"); err != nil {
+		w.Close()
+		t.Fatal(err)
+	}
+	if err := client.CloseWrite(); err != nil {
+		w.Close()
+		t.Fatal(err)
+	}
+	var remote net.Conn
+	select {
+	case remote = <-accepted:
+	case <-time.After(5 * time.Second):
+		w.Close()
+		t.Fatal("proxy did not dial test backend")
+	}
+	defer remote.Close()
+	remote.SetDeadline(time.Now().Add(5 * time.Second))
+	request, err := io.ReadAll(remote)
+	if err != nil || string(request) != "request" {
+		remote.Close()
+		w.Close()
+		t.Fatalf("half-close request: %q, %v", request, err)
+	}
+
+	// Backend deliberately keeps its write side open. Closing the web
+	// listeners must cancel BOTH connected sockets and return promptly.
+	stopped := make(chan struct{})
+	go func() {
+		w.Close()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		remote.Close()
+		<-stopped
+		t.Fatal("web shutdown waited for stalled upstream")
 	}
 }

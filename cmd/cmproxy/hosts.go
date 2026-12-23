@@ -124,4 +124,3 @@ func changeHosts(add bool) error {
 		time.Sleep(200 * time.Millisecond)
 	}
 }
-

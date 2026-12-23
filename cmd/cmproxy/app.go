@@ -104,10 +104,10 @@ func (a *App) session(ctx context.Context) error {
 
 	a.set(Connecting, "Настройка веб-маршрутов и hosts…")
 	web, cleanup, err := prepareRouting(ctx, routingHooks{
-		hostsState: hostsState,
+		hostsState:  hostsState,
 		changeHosts: changeHosts,
-		startWeb: proxy.StartWeb,
-		stopWeb: proxy.StopWeb,
+		startWeb:    proxy.StartWeb,
+		stopWeb:     proxy.StopWeb,
 	})
 	if err != nil {
 		return uerr("Не удалось настроить маршруты 80/443 и hosts", err)

@@ -63,11 +63,11 @@ type webProxy struct {
 func newWebProxy(ips []netip.Addr, listen func(string, string) (net.Listener, error), dialer tcpDialer) (*webProxy, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	w := &webProxy{
-		ctx: ctx,
-		cancel: cancel,
-		dialer: dialer,
-		ips: append([]netip.Addr(nil), ips...),
-		failed: make(chan error, 1),
+		ctx:     ctx,
+		cancel:  cancel,
+		dialer:  dialer,
+		ips:     append([]netip.Addr(nil), ips...),
+		failed:  make(chan error, 1),
 		clients: make(map[net.Conn]struct{}),
 	}
 	// The hostname resolves to the same loopback IP for every protocol.
@@ -134,6 +134,13 @@ func (w *webProxy) handle(c net.Conn, port string) {
 		return
 	}
 	defer upstream.Close()
+	// Close both ends on shutdown, including a half-closed client whose
+	// upstream is stalled waiting to send a response.
+	stop := context.AfterFunc(w.ctx, func() {
+		c.Close()
+		upstream.Close()
+	})
+	defer stop()
 	relay(c, upstream)
 }
 
