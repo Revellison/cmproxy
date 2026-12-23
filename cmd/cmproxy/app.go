@@ -102,14 +102,22 @@ func (a *App) session(ctx context.Context) error {
 		return uerr("Порт 25565 занят", err)
 	}
 
-	a.set(Connecting, "Настройка hosts…")
-	if err := ctx.Err(); err != nil {
-		return err
+	a.set(Connecting, "Настройка веб-маршрутов и hosts…")
+	web, cleanup, err := prepareRouting(ctx, routingHooks{
+		hostsState: hostsState,
+		changeHosts: changeHosts,
+		startWeb: proxy.StartWeb,
+		stopWeb: proxy.StopWeb,
+	})
+	if err != nil {
+		return uerr("Не удалось настроить маршруты 80/443 и hosts", err)
 	}
-	defer removeHosts()
-	if err := changeHosts(true); err != nil {
-		return uerr("Не удалось изменить hosts", err)
-	}
+	defer func() {
+		if err := cleanup(); err != nil {
+			log.Printf("hosts-remove: %v", err)
+			notify(appTitle, "Не удалось убрать запись из hosts")
+		}
+	}()
 
 	if err := ctx.Err(); err != nil {
 		return err
@@ -149,6 +157,8 @@ func (a *App) session(ctx context.Context) error {
 		return nil
 	case <-dead:
 		return uerr("Связь с WARP потеряна", errors.New("watchdog"))
+	case err := <-web.failed:
+		return uerr("Локальный веб-прокси недоступен", err)
 	}
 }
 

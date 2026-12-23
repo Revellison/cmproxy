@@ -10,22 +10,28 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
-// Proxy слушает 127.0.0.1:25565 всё время жизни программы.
-// Пока туннеля нет — отвечает заглушкой (MOTD «включи cmproxy»),
-// когда туннель поднят — прозрачно гонит TCP на backendAddr через WARP.
+type tcpDialer interface {
+	DialContext(context.Context, string, string) (net.Conn, error)
+}
+
+type tunnelDialer struct {
+	dialer tcpDialer
+}
+
+// Proxy keeps the Minecraft listener for the local offline MOTD. Web
+// listeners are separate and only live while a hosts mapping is in use.
 type Proxy struct {
 	mu   sync.Mutex
 	ln   net.Listener
-	tnet atomic.Pointer[netstack.Net]
+	web  *webProxy
+	tnet atomic.Pointer[tunnelDialer]
 }
 
 var proxy = &Proxy{}
 
-// Ensure открывает листенер, если он ещё не открыт. Только IPv4.
+// Ensure opens the game listener if necessary. Only IPv4.
 func (p *Proxy) Ensure() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -41,7 +47,37 @@ func (p *Proxy) Ensure() error {
 	return nil
 }
 
+func (p *Proxy) StartWeb(ctx context.Context) (*webProxy, error) {
+	ips, err := resolveWebAddresses(ctx, net.DefaultResolver.LookupNetIP)
+	if err != nil {
+		return nil, err
+	}
+	w, err := newWebProxy(ips, net.Listen, &net.Dialer{})
+	if err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.web != nil {
+		w.Close()
+		return nil, fmt.Errorf("web proxy already running")
+	}
+	p.web = w
+	return w, nil
+}
+
+func (p *Proxy) StopWeb() {
+	p.mu.Lock()
+	w := p.web
+	p.web = nil
+	p.mu.Unlock()
+	if w != nil {
+		w.Close()
+	}
+}
+
 func (p *Proxy) Stop() {
+	p.StopWeb()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.ln != nil {
@@ -50,7 +86,13 @@ func (p *Proxy) Stop() {
 	}
 }
 
-func (p *Proxy) SetTunnel(t *netstack.Net) { p.tnet.Store(t) }
+func (p *Proxy) SetTunnel(t tcpDialer) {
+	if t == nil {
+		p.tnet.Store(nil)
+		return
+	}
+	p.tnet.Store(&tunnelDialer{dialer: t})
+}
 
 func (p *Proxy) acceptLoop(ln net.Listener) {
 	for {
@@ -74,14 +116,10 @@ func (p *Proxy) handle(c net.Conn) {
 		minecraft.ServeMOTD(c)
 		return
 	}
-	pipe(c, t)
-}
-
-func pipe(c net.Conn, tnet *netstack.Net) {
 	defer c.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	r, err := tnet.DialContext(ctx, "tcp", backendAddr)
+	r, err := t.dialer.DialContext(ctx, "tcp", backendAddr)
 	cancel()
 	if err != nil {
 		log.Printf("proxy: dial %s: %v", backendAddr, err)
@@ -89,8 +127,35 @@ func pipe(c net.Conn, tnet *netstack.Net) {
 	}
 	defer r.Close()
 
-	done := make(chan struct{}, 2)
-	go func() { _, _ = io.Copy(r, c); done <- struct{}{} }()
-	go func() { _, _ = io.Copy(c, r); done <- struct{}{} }()
-	<-done // одна сторона закрылась — закрываем обе (defer)
+	relay(c, r)
+}
+
+// relay preserves byte streams, including a TCP half-close followed by a
+// response. It never interprets Minecraft, TLS or HTTP bytes. A hard error
+// closes both sockets so the other copy goroutine cannot be left blocked.
+func relay(c, r net.Conn) {
+	done := make(chan error, 2)
+	copyTo := func(dst, src net.Conn) {
+		_, err := io.Copy(dst, src)
+		if err == nil {
+			if cw, ok := dst.(interface{ CloseWrite() error }); ok {
+				err = cw.CloseWrite()
+			} else {
+				// For non-TCP implementations that cannot half-close, fall
+				// back to the original close-on-EOF behaviour.
+				err = dst.Close()
+				if err == nil {
+					err = net.ErrClosed
+				}
+			}
+		}
+		done <- err
+	}
+	go copyTo(r, c)
+	go copyTo(c, r)
+	if err := <-done; err != nil {
+		c.Close()
+		r.Close()
+	}
+	<-done
 }

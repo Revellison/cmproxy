@@ -2,7 +2,6 @@ package main
 
 import (
 	"errors"
-	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -126,9 +125,3 @@ func changeHosts(add bool) error {
 	}
 }
 
-func removeHosts() {
-	if err := changeHosts(false); err != nil {
-		log.Printf("hosts-remove: %v", err)
-		notify(appTitle, "Не удалось убрать запись из hosts")
-	}
-}

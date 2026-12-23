@@ -1,0 +1,237 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/netip"
+	"sync"
+	"time"
+)
+
+const maxWebClients = 256
+
+// Resolve the real public website before hosts is modified. Cache only
+// numerical endpoints for this session; subsequent reconnects resolve anew.
+// In particular, never resolve the overridden name from a web handler.
+func resolveWebAddresses(ctx context.Context, lookup func(context.Context, string, string) ([]netip.Addr, error)) ([]netip.Addr, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	addrs, err := lookup(ctx, "ip", hostName)
+	if err != nil {
+		return nil, fmt.Errorf("resolve %s: %w", hostName, err)
+	}
+	seen := make(map[netip.Addr]bool)
+	out := make([]netip.Addr, 0, len(addrs))
+	for _, a := range addrs {
+		a = a.Unmap()
+		// The configured public site must not resolve back to this listener
+		// or a private LAN. Invalid, local and multicast answers are ignored.
+		if !a.IsGlobalUnicast() || a.IsPrivate() || a.IsLoopback() || seen[a] {
+			continue
+		}
+		seen[a] = true
+		out = append(out, a)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("%s has no usable public IP address", hostName)
+	}
+	return out, nil
+}
+
+type webListener struct {
+	net.Listener
+	port string
+}
+
+type webProxy struct {
+	ctx       context.Context
+	cancel    context.CancelFunc
+	dialer    tcpDialer
+	ips       []netip.Addr
+	listeners []webListener
+	failed    chan error
+
+	mu      sync.Mutex
+	closed  bool
+	clients map[net.Conn]struct{}
+	wg      sync.WaitGroup
+}
+
+func newWebProxy(ips []netip.Addr, listen func(string, string) (net.Listener, error), dialer tcpDialer) (*webProxy, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	w := &webProxy{
+		ctx: ctx,
+		cancel: cancel,
+		dialer: dialer,
+		ips: append([]netip.Addr(nil), ips...),
+		failed: make(chan error, 1),
+		clients: make(map[net.Conn]struct{}),
+	}
+	// The hostname resolves to the same loopback IP for every protocol.
+	// Reserve both web ports BEFORE the hosts edit; there is no fallback to
+	// some other service or unprivileged random port if a bind fails.
+	for _, port := range []string{"80", "443"} {
+		addr := net.JoinHostPort("127.0.0.1", port)
+		ln, err := listen("tcp4", addr)
+		if err != nil {
+			w.Close()
+			return nil, fmt.Errorf("listen %s: %w", addr, err)
+		}
+		w.listeners = append(w.listeners, webListener{ln, port})
+	}
+	for _, ln := range w.listeners {
+		w.wg.Add(1)
+		go w.accept(ln)
+	}
+	return w, nil
+}
+
+func (w *webProxy) accept(ln webListener) {
+	defer w.wg.Done()
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			if w.ctx.Err() == nil {
+				select {
+				case w.failed <- fmt.Errorf("listen %s: %w", ln.Addr(), err):
+				default:
+				}
+			}
+			return
+		}
+		w.mu.Lock()
+		if w.closed || len(w.clients) >= maxWebClients {
+			w.mu.Unlock()
+			c.Close()
+			continue
+		}
+		w.clients[c] = struct{}{}
+		w.wg.Add(1)
+		w.mu.Unlock()
+		go w.handle(c, ln.port)
+	}
+}
+
+func (w *webProxy) handle(c net.Conn, port string) {
+	defer w.wg.Done()
+	defer func() {
+		c.Close()
+		w.mu.Lock()
+		delete(w.clients, c)
+		w.mu.Unlock()
+	}()
+
+	ctx, cancel := context.WithTimeout(w.ctx, 10*time.Second)
+	upstream, err := w.dialFixed(ctx, port)
+	cancel()
+	if err != nil {
+		if w.ctx.Err() == nil {
+			log.Printf("web proxy: dial %s:%s: %v", hostName, port, err)
+		}
+		return
+	}
+	defer upstream.Close()
+	relay(c, upstream)
+}
+
+// The only possible destinations are the cached website addresses and the
+// listener's fixed port. No request URI, Host, SNI or client-provided address
+// selects the upstream. Traffic is never sent via the Minecraft tunnel.
+func (w *webProxy) dialFixed(ctx context.Context, port string) (net.Conn, error) {
+	if port != "80" && port != "443" {
+		return nil, fmt.Errorf("invalid web port")
+	}
+	var lastErr error = errors.New("no public website address")
+	for _, ip := range w.ips {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		attempt, cancel := context.WithTimeout(ctx, 3*time.Second)
+		c, err := w.dialer.DialContext(attempt, "tcp", net.JoinHostPort(ip.String(), port))
+		cancel()
+		if err == nil {
+			return c, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+func (w *webProxy) Close() {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return
+	}
+	w.closed = true
+	w.cancel()
+	for _, ln := range w.listeners {
+		ln.Close()
+	}
+	for c := range w.clients {
+		c.Close()
+	}
+	w.mu.Unlock()
+	w.wg.Wait()
+}
+
+type routingHooks struct {
+	hostsState  func() (bool, error)
+	changeHosts func(bool) error
+	startWeb    func(context.Context) (*webProxy, error)
+	stopWeb     func()
+}
+
+// prepareRouting owns the transition between normal OS DNS and the local
+// proxy. It handles a stale managed hosts entry before DNS resolution, and
+// keeps web forwarding alive on a failed cleanup if hosts still points here.
+// The caller must defer the returned cleanup before starting WARP.
+func prepareRouting(ctx context.Context, h routingHooks) (*webProxy, func() error, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	present, err := h.hostsState()
+	if err != nil {
+		return nil, nil, err
+	}
+	if present {
+		if err := h.changeHosts(false); err != nil {
+			return nil, nil, fmt.Errorf("remove stale hosts entry: %w", err)
+		}
+	}
+	// A previous cleanup could have kept web forwarders alive until we
+	// successfully removed the stale entry above.
+	h.stopWeb()
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	web, err := h.startWeb(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		h.stopWeb()
+		return nil, nil, err
+	}
+	cleanup := func() error {
+		if err := h.changeHosts(false); err != nil {
+			// A failed privileged operation may still have removed the entry.
+			if present, checkErr := h.hostsState(); checkErr == nil && !present {
+				h.stopWeb()
+			}
+			return err
+		}
+		h.stopWeb()
+		return nil
+	}
+	if err := h.changeHosts(true); err != nil {
+		return nil, nil, errors.Join(err, cleanup())
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, errors.Join(err, cleanup())
+	}
+	return web, cleanup, nil
+}

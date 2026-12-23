@@ -1,0 +1,300 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+type testDialFunc func(context.Context, string, string) (net.Conn, error)
+
+func (f testDialFunc) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return f(ctx, network, addr)
+}
+
+func TestResolveWebAddressesBeforeHosts(t *testing.T) {
+	public := netip.MustParseAddr("203.0.113.8")
+	public6 := netip.MustParseAddr("2001:db8::8")
+	got, err := resolveWebAddresses(context.Background(), func(_ context.Context, network, host string) ([]netip.Addr, error) {
+		if network != "ip" || host != hostName {
+			t.Fatalf("unexpected resolution: %q %q", network, host)
+		}
+		return []netip.Addr{
+			netip.MustParseAddr("127.0.0.1"),
+			netip.MustParseAddr("::1"),
+			netip.MustParseAddr("::ffff:127.0.0.1"),
+			netip.MustParseAddr("192.168.10.1"),
+			netip.MustParseAddr("169.254.10.1"),
+			public, public6, public,
+		}, nil
+	})
+	if err != nil || !reflect.DeepEqual(got, []netip.Addr{public, public6}) {
+		t.Fatalf("got %v, %v", got, err)
+	}
+	_, err = resolveWebAddresses(context.Background(), func(context.Context, string, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+	})
+	if err == nil {
+		t.Fatal("loopback-only result must fail closed")
+	}
+}
+
+func TestSeparateWebPortsAndTLS(t *testing.T) {
+	// Two local test backends; the real host is never contacted.
+	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != hostName || r.URL.Path != "/start" {
+			t.Errorf("HTTP host/path altered: %s %s", r.Host, r.URL.Path)
+		}
+		http.Redirect(w, r, "https://"+hostName+"/next", http.StatusMovedPermanently)
+	}))
+	defer httpServer.Close()
+
+	tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != "example.com" || r.TLS == nil || r.TLS.ServerName != "example.com" {
+			t.Errorf("TLS SNI or HTTP Host not preserved: host=%q tls=%v", r.Host, r.TLS)
+		}
+		io.WriteString(w, "TLS works")
+	}))
+	defer tlsServer.Close()
+
+	// A fake DNS result and dialer prove both direct paths use the same
+	// pre-resolved numerical frontend but different ports.
+	websiteIP := netip.MustParseAddr("203.0.113.8")
+	web, err := newWebProxy([]netip.Addr{websiteIP}, func(network, addr string) (net.Listener, error) {
+		if network != "tcp4" || (addr != "127.0.0.1:80" && addr != "127.0.0.1:443") {
+			return nil, errors.New("unexpected local bind: " + network + " " + addr)
+		}
+		return net.Listen(network, "127.0.0.1:0")
+	}, testDialFunc(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		var dst string
+		switch addr {
+		case "203.0.113.8:80":
+			dst = httpServer.Listener.Addr().String()
+		case "203.0.113.8:443":
+			dst = tlsServer.Listener.Addr().String()
+		default:
+			return nil, errors.New("unexpected direct upstream: " + addr)
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, dst)
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer web.Close()
+
+	// URL remains the public hostname. Only the socket dial is redirected
+	// to one of the local test listeners, just as a hosts entry would do.
+	local := map[string]string{}
+	for _, ln := range web.listeners {
+		local[ln.port] = ln.Addr().String()
+	}
+	dialLocal := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		_, port, err := net.SplitHostPort(addr)
+		if err != nil || local[port] == "" {
+			return nil, errors.New("unexpected client address: " + addr)
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, local[port])
+	}
+	// httptest's standard certificate is valid for example.com; keep
+	// actual certificate verification enabled.
+	cfg := tlsServer.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	cfg.InsecureSkipVerify = false
+	tr := &http.Transport{DialContext: dialLocal, TLSClientConfig: cfg}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{
+		Transport: tr,
+		Timeout: 5*time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	res, err := client.Get("http://"+hostName+"/start")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusMovedPermanently || res.Header.Get("Location") != "https://"+hostName+"/next" {
+		t.Fatalf("unexpected redirect: %d %q", res.StatusCode, res.Header.Get("Location"))
+	}
+	res, err = client.Get("https://example.com/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(res.Body)
+	res.Body.Close()
+	if err != nil || string(body) != "TLS works" {
+		t.Fatalf("TLS response: %q %v", body, err)
+	}
+}
+
+func TestWebBindFailureRollsBackAllListeners(t *testing.T) {
+	var first net.Listener
+	_, err := newWebProxy([]netip.Addr{netip.MustParseAddr("203.0.113.8")}, func(network, addr string) (net.Listener, error) {
+		if strings.HasSuffix(addr, ":443") {
+			return nil, errors.New("busy")
+		}
+		var err error
+		first, err = net.Listen(network, "127.0.0.1:0")
+		return first, err
+	}, &net.Dialer{})
+	if err == nil || first == nil {
+		t.Fatalf("expected second bind failure, got %v", err)
+	}
+	c, dialErr := net.DialTimeout("tcp", first.Addr().String(), time.Second)
+	if c != nil {
+		c.Close()
+	}
+	if dialErr == nil {
+		t.Fatal("partial startup leaked the first listener")
+	}
+}
+
+func TestRoutingPreparationAndCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		stale     bool
+		bindErr   bool
+		addErr    bool
+		removeErr bool
+		cancelOnAdd bool
+		want      []string
+	}{
+		{name: "normal", want: []string{"stop", "start", "add", "remove", "stop"}},
+		{name: "stale", stale: true, want: []string{"remove", "stop", "start", "add", "remove", "stop"}},
+		{name: "bind fails", bindErr: true, want: []string{"stop", "start"}},
+		{name: "partially edited hosts", addErr: true, want: []string{"stop", "start", "add", "remove", "stop"}},
+		{name: "cancelled after add", cancelOnAdd: true, want: []string{"stop", "start", "add", "remove", "stop"}},
+		{name: "failed remove keeps web working", removeErr: true, want: []string{"stop", "start", "add", "remove"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			present := tc.stale
+			var got []string
+			_, cleanup, err := prepareRouting(ctx, routingHooks{
+				hostsState: func() (bool, error) { return present, nil },
+				changeHosts: func(add bool) error {
+					if add {
+						got = append(got, "add")
+						present = true
+						if tc.cancelOnAdd {
+							cancel()
+						}
+						if tc.addErr {
+							return errors.New("partially edited")
+						}
+					} else {
+						got = append(got, "remove")
+						if tc.removeErr {
+							return errors.New("permission denied")
+						}
+						present = false
+					}
+					return nil
+				},
+				startWeb: func(context.Context) (*webProxy, error) {
+					got = append(got, "start")
+					if tc.bindErr {
+						return nil, errors.New("busy")
+					}
+					if present {
+						t.Fatal("resolve/bind performed while hosts was still mapped")
+					}
+					return &webProxy{}, nil
+				},
+				stopWeb: func() { got = append(got, "stop") },
+			})
+			if tc.bindErr || tc.addErr || tc.cancelOnAdd {
+				if err == nil || cleanup != nil {
+					t.Fatalf("expected setup failure, got %v", err)
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = cleanup()
+				if (err != nil) != tc.removeErr {
+					t.Fatalf("cleanup error: %v", err)
+				}
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("steps %v, want %v", got, tc.want)
+			}
+			if present != tc.removeErr {
+				t.Fatalf("unexpected hosts state %v", present)
+			}
+		})
+	}
+}
+
+func TestMinecraftUsesOnlyTunnelAndKeepsHalfClose(t *testing.T) {
+	// The game's tunnel dial is faked, but the client, proxy, and backend
+	// sockets are real TCP connections on loopback.
+	backend, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+	backendDone := make(chan error, 1)
+	go func() {
+		c, err := backend.Accept()
+		if err != nil {
+			backendDone <- err
+			return
+		}
+		defer c.Close()
+		c.SetDeadline(time.Now().Add(5*time.Second))
+		request, err := io.ReadAll(c)
+		if err == nil && string(request) != "minecraft" {
+			err = errors.New("unexpected game request")
+		}
+		if err == nil {
+			_, err = io.WriteString(c, "game response")
+		}
+		backendDone <- err
+	}()
+
+	p := &Proxy{}
+	p.SetTunnel(testDialFunc(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if network != "tcp" || addr != backendAddr {
+			return nil, errors.New("incorrect WARP target: " + addr)
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, backend.Addr().String())
+	}))
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err == nil {
+			p.handle(c)
+		}
+	}()
+	client, err := net.DialTCP("tcp4", nil, ln.Addr().(*net.TCPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	client.SetDeadline(time.Now().Add(5*time.Second))
+	if _, err := io.WriteString(client, "minecraft"); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	response, err := io.ReadAll(client)
+	if err != nil || string(response) != "game response" {
+		t.Fatalf("half-close lost response: %q %v", response, err)
+	}
+	if err := <-backendDone; err != nil {
+		t.Fatal(err)
+	}
+}
