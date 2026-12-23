@@ -10,8 +10,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestMacPrivateSocketValidation(t *testing.T) {
@@ -120,5 +123,35 @@ func TestMacPrivilegedWebBind(t *testing.T) {
 			t.Fatalf("unprivileged accept after helper exit failed: %q, %v", payload, err)
 		}
 		t.Logf("privileged helper exited; unprivileged process accepted %s", addr)
+	}
+}
+
+func TestMacListenerFDValidation(t *testing.T) {
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	unix.CloseOnExec(fd)
+	err = unix.Bind(fd, &unix.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sa, err := unix.Getsockname(fd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := strconv.Itoa(sa.(*unix.SockaddrInet4).Port)
+	if err := validateMacListenerFD(fd, port); err == nil {
+		t.Fatal("accepted bound but non-listening stream socket")
+	}
+	if err := unix.Listen(fd, 16); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateMacListenerFD(fd, port); err != nil {
+		t.Fatalf("rejected real listener: %v", err)
+	}
+	if err := validateMacListenerFD(fd, "1"); err == nil {
+		t.Fatal("accepted wrong port")
 	}
 }
