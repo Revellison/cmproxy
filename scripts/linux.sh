@@ -7,7 +7,7 @@ mkdir -p "$root/DEBIAN" "$root/usr/share/applications"
 cat > "$root/DEBIAN/control" <<EOF
 Package: cmproxy
 Architecture: amd64
-Version: ${VERSION:-1.1.0}
+Version: ${VERSION:-1.1.1}
 Maintainer: cmproxy <admin@cmcraft.su>
 Depends: pkexec, libcap2-bin
 Recommends: libnotify-bin
