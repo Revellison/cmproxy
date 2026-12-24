@@ -16,6 +16,13 @@ type tcpDialer interface {
 	DialContext(context.Context, string, string) (net.Conn, error)
 }
 
+// Both operations belong to the same userspace WARP stack. The website
+// cannot accidentally use an OS TCP dialer or the system hosts resolver.
+type warpNetwork interface {
+	tcpDialer
+	LookupContextHost(context.Context, string) ([]string, error)
+}
+
 type tunnelDialer struct {
 	dialer tcpDialer
 }
@@ -47,16 +54,19 @@ func (p *Proxy) Ensure() error {
 	return nil
 }
 
-func (p *Proxy) StartWeb(ctx context.Context) (*webProxy, error) {
-	ips, err := resolveWebAddresses(ctx, net.DefaultResolver.LookupNetIP)
+func (p *Proxy) startWeb(ctx context.Context, warp warpNetwork, bind func(context.Context) ([]webListener, error)) (*webProxy, error) {
+	if warp == nil {
+		return nil, fmt.Errorf("WARP network unavailable")
+	}
+	ips, err := resolveWebAddresses(ctx, warp.LookupContextHost)
 	if err != nil {
 		return nil, err
 	}
-	listeners, err := bindPlatformWebPorts(ctx)
+	listeners, err := bind(ctx)
 	if err != nil {
 		return nil, err
 	}
-	w := startWebProxy(ips, listeners, &net.Dialer{})
+	w := startWebProxy(ctx, ips, listeners, warp)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.web != nil {

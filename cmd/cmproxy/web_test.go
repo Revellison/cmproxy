@@ -21,31 +21,50 @@ func (f testDialFunc) DialContext(ctx context.Context, network, addr string) (ne
 	return f(ctx, network, addr)
 }
 
-func TestResolveWebAddressesBeforeHosts(t *testing.T) {
+type fakeWarp struct {
+	testDialFunc
+	lookup func(context.Context, string) ([]string, error)
+}
+
+func (w fakeWarp) LookupContextHost(ctx context.Context, host string) ([]string, error) {
+	return w.lookup(ctx, host)
+}
+
+func TestResolveWebAddressesViaWarpIPv4(t *testing.T) {
 	public := netip.MustParseAddr("203.0.113.8")
-	public6 := netip.MustParseAddr("2001:db8::8")
-	got, err := resolveWebAddresses(context.Background(), func(_ context.Context, network, host string) ([]netip.Addr, error) {
-		if network != "ip" || host != hostName {
-			t.Fatalf("unexpected resolution: %q %q", network, host)
+	got, err := resolveWebAddresses(context.Background(), func(_ context.Context, host string) ([]string, error) {
+		if host != hostName {
+			t.Fatalf("unexpected resolution: %q", host)
 		}
-		return []netip.Addr{
-			netip.MustParseAddr("127.0.0.1"),
-			netip.MustParseAddr("::1"),
-			netip.MustParseAddr("::ffff:127.0.0.1"),
-			netip.MustParseAddr("192.168.10.1"),
-			netip.MustParseAddr("169.254.10.1"),
-			netip.MustParseAddr("100.64.0.2"),
-			public, public6, public,
-		}, nil
+		return []string{"junk", "127.0.0.1", "::1", "::ffff:127.0.0.1", "192.168.10.1",
+			"169.254.10.1", "100.64.0.2", public.String(), "2001:db8::8", public.String()}, nil
 	})
-	if err != nil || !reflect.DeepEqual(got, []netip.Addr{public, public6}) {
+	if err != nil || !reflect.DeepEqual(got, []netip.Addr{public}) {
 		t.Fatalf("got %v, %v", got, err)
 	}
-	_, err = resolveWebAddresses(context.Background(), func(context.Context, string, string) ([]netip.Addr, error) {
-		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
-	})
-	if err == nil {
-		t.Fatal("loopback-only result must fail closed")
+	for _, addr := range []string{"127.0.0.1", "2001:db8::8"} {
+		_, err = resolveWebAddresses(context.Background(), func(context.Context, string) ([]string, error) {
+			return []string{addr}, nil
+		})
+		if err == nil {
+			t.Fatal("unusable answer must fail closed:", addr)
+		}
+	}
+}
+
+func TestWebStartupFailsClosedWithoutWarpOrTunnelDNS(t *testing.T) {
+	dnsErr := errors.New("tunnel DNS unavailable")
+	for _, warp := range []warpNetwork{nil, fakeWarp{lookup: func(context.Context, string) ([]string, error) {
+		return nil, dnsErr
+	}}} {
+		p := &Proxy{}
+		_, err := p.startWeb(context.Background(), warp, func(context.Context) ([]webListener, error) {
+			t.Fatal("listener opened without a usable tunnel")
+			return nil, nil
+		})
+		if err == nil || (warp != nil && !errors.Is(err, dnsErr)) {
+			t.Fatalf("must fail without direct DNS fallback: %v", err)
+		}
 	}
 }
 
@@ -67,30 +86,46 @@ func TestSeparateWebPortsAndTLS(t *testing.T) {
 	}))
 	defer tlsServer.Close()
 
-	// A fake DNS result and dialer prove both direct paths use the same
-	// pre-resolved numerical frontend but different ports.
-	websiteIP := netip.MustParseAddr("203.0.113.8")
-	web, err := newWebProxy([]netip.Addr{websiteIP}, func(network, addr string) (net.Listener, error) {
-		if network != "tcp4" || (addr != "127.0.0.1:80" && addr != "127.0.0.1:443") {
-			return nil, errors.New("unexpected local bind: " + network + " " + addr)
-		}
-		return net.Listen(network, "127.0.0.1:0")
-	}, testDialFunc(func(ctx context.Context, network, addr string) (net.Conn, error) {
-		var dst string
-		switch addr {
-		case "203.0.113.8:80":
-			dst = httpServer.Listener.Addr().String()
-		case "203.0.113.8:443":
-			dst = tlsServer.Listener.Addr().String()
-		default:
-			return nil, errors.New("unexpected direct upstream: " + addr)
-		}
-		return (&net.Dialer{}).DialContext(ctx, network, dst)
-	}))
+	// Exercise the same entry point as App.session. Only the fake WARP
+	// network knows the website address and how to reach these two origins.
+	p := &Proxy{}
+	lookups := 0
+	warp := fakeWarp{
+		lookup: func(_ context.Context, name string) ([]string, error) {
+			lookups++
+			if name != hostName {
+				t.Fatalf("not the configured website: %q", name)
+			}
+			return []string{"203.0.113.8"}, nil
+		},
+		testDialFunc: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			var dst string
+			switch addr {
+			case "203.0.113.8:80":
+				dst = httpServer.Listener.Addr().String()
+			case "203.0.113.8:443":
+				dst = tlsServer.Listener.Addr().String()
+			default:
+				return nil, errors.New("unexpected WARP destination: " + addr)
+			}
+			return (&net.Dialer{}).DialContext(ctx, network, dst)
+		},
+	}
+	web, err := p.startWeb(context.Background(), warp, func(context.Context) ([]webListener, error) {
+		return reserveWebPorts(func(network, addr string) (net.Listener, error) {
+			if network != "tcp4" || (addr != "127.0.0.1:80" && addr != "127.0.0.1:443") {
+				return nil, errors.New("unexpected local bind: " + network + " " + addr)
+			}
+			return net.Listen(network, "127.0.0.1:0")
+		})
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer web.Close()
+	defer p.StopWeb()
+	if lookups != 1 {
+		t.Fatalf("got %d WARP DNS lookups, want 1", lookups)
+	}
 
 	// URL remains the public hostname. Only the socket dial is redirected
 	// to one of the local test listeners, just as a hosts entry would do.
@@ -135,6 +170,23 @@ func TestSeparateWebPortsAndTLS(t *testing.T) {
 	}
 }
 
+func TestWebDialFailureStaysOnWarp(t *testing.T) {
+	failed := errors.New("WARP unavailable")
+	ips := []netip.Addr{netip.MustParseAddr("203.0.113.1"), netip.MustParseAddr("203.0.113.2")}
+	for _, port := range []string{"80", "443"} {
+		var tried []string
+		w := &webProxy{ips: ips, dialer: testDialFunc(func(_ context.Context, network, addr string) (net.Conn, error) {
+			tried = append(tried, network+" "+addr)
+			return nil, failed
+		})}
+		conn, err := w.dialFixed(context.Background(), port)
+		if conn != nil || !errors.Is(err, failed) || !reflect.DeepEqual(tried,
+			[]string{"tcp 203.0.113.1:" + port, "tcp 203.0.113.2:" + port}) {
+			t.Fatalf("port %s: conn=%v err=%v tried=%v", port, conn, err, tried)
+		}
+	}
+}
+
 func TestWebBindFailureRollsBackAllListeners(t *testing.T) {
 	var first net.Listener
 	_, err := newWebProxy([]netip.Addr{netip.MustParseAddr("203.0.113.8")}, func(network, addr string) (net.Listener, error) {
@@ -172,14 +224,15 @@ func TestRoutingPreparationAndCleanup(t *testing.T) {
 		{name: "bind fails", bindErr: true, want: []string{"stop", "start"}},
 		{name: "partially edited hosts", addErr: true, want: []string{"stop", "start", "add", "remove", "stop"}},
 		{name: "cancelled after add", cancelOnAdd: true, want: []string{"stop", "start", "add", "remove", "stop"}},
-		{name: "failed remove keeps web working", removeErr: true, want: []string{"stop", "start", "add", "remove"}},
+		{name: "failed remove still retires web", removeErr: true, want: []string{"stop", "start", "add", "remove", "stop"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			present := tc.stale
 			var got []string
-			_, cleanup, err := prepareRouting(ctx, routingHooks{
+			var webCtx context.Context
+			hooks := routingHooks{
 				hostsState: func() (bool, error) { return present, nil },
 				changeHosts: func(add bool) error {
 					if add {
@@ -200,7 +253,8 @@ func TestRoutingPreparationAndCleanup(t *testing.T) {
 					}
 					return nil
 				},
-				startWeb: func(context.Context) (*webProxy, error) {
+				startWeb: func(ctx context.Context) (*webProxy, error) {
+					webCtx = ctx
 					got = append(got, "start")
 					if tc.bindErr {
 						return nil, errors.New("busy")
@@ -211,7 +265,11 @@ func TestRoutingPreparationAndCleanup(t *testing.T) {
 					return &webProxy{}, nil
 				},
 				stopWeb: func() { got = append(got, "stop") },
-			})
+			}
+			if err := resetRouting(ctx, hooks); err != nil {
+				t.Fatal(err)
+			}
+			_, cleanup, err := prepareRouting(ctx, hooks)
 			if tc.bindErr || tc.addErr || tc.cancelOnAdd {
 				if err == nil || cleanup != nil {
 					t.Fatalf("expected setup failure, got %v", err)
@@ -227,6 +285,9 @@ func TestRoutingPreparationAndCleanup(t *testing.T) {
 			}
 			if !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("steps %v, want %v", got, tc.want)
+			}
+			if webCtx != nil && webCtx.Err() == nil {
+				t.Fatal("session retained a usable web context after shutdown")
 			}
 			if present != tc.removeErr {
 				t.Fatalf("unexpected hosts state %v", present)

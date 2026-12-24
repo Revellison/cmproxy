@@ -15,31 +15,34 @@ const maxWebClients = 256
 
 var sharedIPv4 = netip.MustParsePrefix("100.64.0.0/10")
 
-// Resolve the real public website before hosts is modified. Cache only
-// numerical endpoints for this session; subsequent reconnects resolve anew.
-// In particular, never resolve the overridden name from a web handler.
-func resolveWebAddresses(ctx context.Context, lookup func(context.Context, string, string) ([]netip.Addr, error)) ([]netip.Addr, error) {
+// The supplied resolver is the IPv4 WARP netstack's DNS resolver, not the
+// host OS resolver. Keep only fixed public A answers for this session.
+func resolveWebAddresses(ctx context.Context, lookup func(context.Context, string) ([]string, error)) ([]netip.Addr, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	addrs, err := lookup(ctx, "ip", hostName)
+	addrs, err := lookup(ctx, hostName)
 	if err != nil {
 		return nil, fmt.Errorf("resolve %s: %w", hostName, err)
 	}
 	seen := make(map[netip.Addr]bool)
 	out := make([]netip.Addr, 0, len(addrs))
-	for _, a := range addrs {
+	for _, raw := range addrs {
+		a, err := netip.ParseAddr(raw)
+		if err != nil {
+			continue
+		}
 		a = a.Unmap()
 		// The website must not resolve back to this listener or a private
 		// LAN. Reject invalid, local, shared and multicast answers. This
 		// is an address safety check, not a proof of Internet reachability.
-		if !a.IsGlobalUnicast() || a.IsPrivate() || a.IsLoopback() || a.Zone() != "" || sharedIPv4.Contains(a) || seen[a] {
+		if !a.Is4() || !a.IsGlobalUnicast() || a.IsPrivate() || a.IsLoopback() || a.Zone() != "" || sharedIPv4.Contains(a) || seen[a] {
 			continue
 		}
 		seen[a] = true
 		out = append(out, a)
 	}
 	if len(out) == 0 {
-		return nil, fmt.Errorf("%s has no usable public IP address", hostName)
+		return nil, fmt.Errorf("%s has no usable public IPv4 address", hostName)
 	}
 	return out, nil
 }
@@ -91,12 +94,12 @@ func newWebProxy(ips []netip.Addr, listen func(string, string) (net.Listener, er
 	if err != nil {
 		return nil, err
 	}
-	return startWebProxy(ips, listeners, dialer), nil
+	return startWebProxy(context.Background(), ips, listeners, dialer), nil
 }
 
 // Ownership of the already-bound sockets passes to the unprivileged proxy.
-func startWebProxy(ips []netip.Addr, listeners []webListener, dialer tcpDialer) *webProxy {
-	ctx, cancel := context.WithCancel(context.Background())
+func startWebProxy(parent context.Context, ips []netip.Addr, listeners []webListener, dialer tcpDialer) *webProxy {
+	ctx, cancel := context.WithCancel(parent)
 	w := &webProxy{
 		ctx:       ctx,
 		cancel:    cancel,
@@ -170,7 +173,7 @@ func (w *webProxy) handle(c net.Conn, port string) {
 
 // The only possible destinations are the cached website addresses and the
 // listener's fixed port. No request URI, Host, SNI or client-provided address
-// selects the upstream. Traffic is never sent via the Minecraft tunnel.
+// selects the upstream. Every attempt uses this session's WARP dialer.
 func (w *webProxy) dialFixed(ctx context.Context, port string) (net.Conn, error) {
 	if port != "80" && port != "443" {
 		return nil, fmt.Errorf("invalid web port")
@@ -216,47 +219,46 @@ type routingHooks struct {
 	stopWeb     func()
 }
 
-// prepareRouting owns the transition between normal OS DNS and the local
-// proxy. It handles a stale managed hosts entry before DNS resolution, and
-// keeps web forwarding alive on a failed cleanup if hosts still points here.
-// The caller must defer the returned cleanup before starting WARP.
+// Restore any stale managed mapping before doing slow WARP startup work.
+func resetRouting(ctx context.Context, h routingHooks) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	present, err := h.hostsState()
+	if err != nil {
+		return err
+	}
+	if present {
+		if err := h.changeHosts(false); err != nil {
+			return fmt.Errorf("remove stale hosts entry: %w", err)
+		}
+	}
+	h.stopWeb()
+	return ctx.Err()
+}
+
+// Install hosts only after WARP and both local web listeners are ready.
+// Retire all web connections on session cancellation; even a failed hosts
+// cleanup must not keep either a dead WARP stack or a direct fallback alive.
 func prepareRouting(ctx context.Context, h routingHooks) (*webProxy, func() error, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	present, err := h.hostsState()
+	webCtx, cancelWeb := context.WithCancel(ctx)
+	web, err := h.startWeb(webCtx)
 	if err != nil {
-		return nil, nil, err
-	}
-	if present {
-		if err := h.changeHosts(false); err != nil {
-			return nil, nil, fmt.Errorf("remove stale hosts entry: %w", err)
-		}
-	}
-	// A previous cleanup could have kept web forwarders alive until we
-	// successfully removed the stale entry above.
-	h.stopWeb()
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
-	}
-	web, err := h.startWeb(ctx)
-	if err != nil {
+		cancelWeb()
 		return nil, nil, err
 	}
 	if err := ctx.Err(); err != nil {
+		cancelWeb()
 		h.stopWeb()
 		return nil, nil, err
 	}
 	cleanup := func() error {
-		if err := h.changeHosts(false); err != nil {
-			// A failed privileged operation may still have removed the entry.
-			if present, checkErr := h.hostsState(); checkErr == nil && !present {
-				h.stopWeb()
-			}
-			return err
-		}
-		h.stopWeb()
-		return nil
+		cancelWeb()
+		defer h.stopWeb()
+		return h.changeHosts(false)
 	}
 	if err := h.changeHosts(true); err != nil {
 		return nil, nil, errors.Join(err, cleanup())
