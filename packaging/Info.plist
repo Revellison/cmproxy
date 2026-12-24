@@ -6,8 +6,8 @@
 	<key>CFBundleDisplayName</key><string>cmproxy</string>
 	<key>CFBundleIdentifier</key><string>su.cmproxy.tray</string>
 	<key>CFBundleExecutable</key><string>cmproxy</string>
-	<key>CFBundleVersion</key><string>1.1.0</string>
-	<key>CFBundleShortVersionString</key><string>1.1.0</string>
+	<key>CFBundleVersion</key><string>1.1.1</string>
+	<key>CFBundleShortVersionString</key><string>1.1.1</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
 	<!-- без иконки в доке -->
 	<key>LSUIElement</key><true/>
